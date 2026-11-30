@@ -1,0 +1,99 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface CustomGame {
+  name: string;
+  paths: string[];
+}
+
+export interface Config {
+  backupRoot: string;
+  extraGameRoots: string[];
+  customGames: CustomGame[];
+  excludePatterns: string[];
+}
+
+export type GameSource = "manifest" | "custom" | "backup-only";
+
+export interface GameInfo {
+  name: string;
+  source: GameSource;
+  steamId: number | null;
+  savePaths: string[];
+  fileCount: number;
+  totalSize: number;
+  lastModified: string | null;
+  backupCount: number;
+  lastBackup: string | null;
+}
+
+export interface BackupInfo {
+  id: string;
+  created: string;
+  reason: "manual" | "pre-restore" | string;
+  totalSize: number;
+  fileCount: number;
+}
+
+export interface RestoreResult {
+  restoredFiles: number;
+  safetyBackup: string | null;
+}
+
+export interface SyncStatus {
+  isRepo: boolean;
+  remote: string | null;
+  pendingChanges: number;
+}
+
+export const api = {
+  getConfig: () => invoke<Config>("get_config"),
+  setConfig: (config: Config) => invoke<void>("set_config", { config }),
+  scanGames: () => invoke<GameInfo[]>("scan_games"),
+  listGames: () => invoke<GameInfo[]>("list_games"),
+  updateManifest: () => invoke<number>("update_manifest"),
+  backupGame: (name: string) => invoke<BackupInfo>("backup_game", { name }),
+  backupAll: () =>
+    invoke<{ backedUp: number; unchanged: number; failed: string[] }>("backup_all"),
+  listBackups: (name: string) => invoke<BackupInfo[]>("list_backups", { name }),
+  restoreBackup: (name: string, id: string) =>
+    invoke<RestoreResult>("restore_backup", { name, id }),
+  defaultExcludes: () => invoke<string[]>("default_excludes"),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncNow: () => invoke<string>("sync_now"),
+  openFolder: (path: string) => invoke<void>("open_folder", { path }),
+};
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = bytes / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+export function formatDate(iso: string | null): string {
+  if (!iso) return "never";
+  return new Date(iso).toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+}
+
+export function timeAgo(iso: string | null): string {
+  if (!iso) return "never";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return "just now";
+  const min = s / 60;
+  if (min < 60) return `${Math.floor(min)} min ago`;
+  const h = min / 60;
+  if (h < 24) return `${Math.floor(h)} h ago`;
+  const d = h / 24;
+  if (d < 30) return `${Math.floor(d)} d ago`;
+  const mo = d / 30;
+  if (mo < 12) return `${Math.floor(mo)} mo ago`;
+  return `${Math.floor(mo / 12)} y ago`;
+}

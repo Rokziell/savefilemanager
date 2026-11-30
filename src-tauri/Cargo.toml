@@ -1,0 +1,48 @@
+[package]
+name = "savefilemanager"
+version = "0.1.0"
+description = "Keep all your game saves in one place"
+authors = ["Renato Mazzilli"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "savefilemanager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9.34"
+glob = "0.3.4"
+walkdir = "2.5.1"
+dirs = "7.0.0"
+anyhow = "1.0.105"
+tauri-plugin-dialog = "2.8.4"
+chrono = { version = "0.4.45", features = ["serde"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls"] }
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# Optimize dependencies in dev builds: parsing the 17 MB manifest is slow otherwise.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"
