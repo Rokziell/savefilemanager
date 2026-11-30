@@ -252,24 +252,141 @@ pub fn summarize_all(root: &Path) -> BTreeMap<String, Summary> {
     out
 }
 
+/// One file inside a backup, for choosing what to restore.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentEntry {
+    /// Path inside the backup (`files/...`), also the id used to select it.
+    pub stored: String,
+    pub original: String,
+    pub size: u64,
+    /// When the game last wrote the file before it was backed up (RFC 3339).
+    pub modified: Option<String>,
+}
+
+/// The files in one backup.
+pub fn contents(root: &Path, game: &str, id: &str) -> anyhow::Result<Vec<ContentEntry>> {
+    let dir = game_dir(root, game).join(id);
+    let meta = read_meta(&dir).with_context(|| format!("backup {id} of {game} not found"))?;
+    Ok(meta
+        .files
+        .into_iter()
+        .map(|f| {
+            let modified = std::fs::metadata(dir.join(&f.stored))
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339());
+            ContentEntry { stored: f.stored, original: f.original, size: f.size, modified }
+        })
+        .collect())
+}
+
+/// True if both files have exactly the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (fa, fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ra, mut rb) = (std::io::BufReader::new(fa), std::io::BufReader::new(fb));
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = ra.read(&mut ba)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        rb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
     pub restored_files: usize,
+    /// Files re-read after restoring and confirmed identical to the backup.
+    pub verified_files: usize,
+    /// Restored files whose contents don't match the backup (should be empty).
+    pub mismatched: Vec<String>,
     /// Id of the safety backup taken of the files that were about to be overwritten.
     pub safety_backup: Option<String>,
 }
 
-/// Copies a backup's files back to their original locations.
-/// First takes a "pre-restore" backup of every file that would be overwritten.
+/// One restore, as shown in the game's restore history.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRecord {
+    /// When the restore happened (RFC 3339).
+    pub at: String,
+    pub backup_id: String,
+    /// When the restored backup was made.
+    pub backup_created: String,
+    pub files: usize,
+    /// The backup holds more files than were restored.
+    pub partial: bool,
+    pub verified: bool,
+    pub safety_backup: Option<String>,
+}
+
+const HISTORY_FILE: &str = "restore-history.json";
+
+/// Past restores of a game, newest first.
+pub fn restore_history(root: &Path, game: &str) -> Vec<RestoreRecord> {
+    let path = game_dir(root, game).join(HISTORY_FILE);
+    let mut list: Vec<RestoreRecord> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    list.sort_by(|a, b| b.at.cmp(&a.at));
+    list
+}
+
+fn add_history(root: &Path, game: &str, record: RestoreRecord) -> anyhow::Result<()> {
+    let mut list = restore_history(root, game);
+    list.insert(0, record);
+    let path = game_dir(root, game).join(HISTORY_FILE);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&list)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Copies a backup's files back to their original locations: all of them, or
+/// only the ones whose `stored` path is in `only`.
+/// First takes a "pre-restore" backup of every file that would be overwritten,
+/// then re-reads every restored file to confirm it matches the backup, and
+/// records the restore in the game's history.
 /// `save_roots` (the game's current save locations, if known) only affect how
 /// the safety backup is laid out.
-pub fn restore(root: &Path, game: &str, id: &str, save_roots: &[PathBuf]) -> anyhow::Result<RestoreResult> {
+pub fn restore(
+    root: &Path,
+    game: &str,
+    id: &str,
+    save_roots: &[PathBuf],
+    only: Option<&[String]>,
+) -> anyhow::Result<RestoreResult> {
     let dir = game_dir(root, game).join(id);
     let meta = read_meta(&dir).with_context(|| format!("backup {id} of {game} not found"))?;
 
-    let existing: Vec<PathBuf> = meta
-        .files
+    let selected: Vec<&BackupFile> = match only {
+        None => meta.files.iter().collect(),
+        Some(list) => {
+            let wanted: std::collections::HashSet<&str> = list.iter().map(String::as_str).collect();
+            let picked: Vec<&BackupFile> =
+                meta.files.iter().filter(|f| wanted.contains(f.stored.as_str())).collect();
+            if picked.len() != wanted.len() {
+                bail!("Some of the chosen files aren't in this backup. Nothing was restored.");
+            }
+            picked
+        }
+    };
+    if selected.is_empty() {
+        bail!("No files were chosen to restore.");
+    }
+
+    let existing: Vec<PathBuf> = selected
         .iter()
         .map(|f| PathBuf::from(&f.original))
         .filter(|p| p.is_file())
@@ -280,7 +397,7 @@ pub fn restore(root: &Path, game: &str, id: &str, save_roots: &[PathBuf]) -> any
         Some(create(root, game, &existing, save_roots, "pre-restore").context("safety backup before restore failed; nothing was restored")?.id)
     };
 
-    for f in &meta.files {
+    for f in &selected {
         let src = dir.join(&f.stored);
         let dest = PathBuf::from(&f.original);
         if let Some(parent) = dest.parent() {
@@ -288,7 +405,33 @@ pub fn restore(root: &Path, game: &str, id: &str, save_roots: &[PathBuf]) -> any
         }
         copy_file(&src, &dest).with_context(|| format!("restoring {}", dest.display()))?;
     }
-    Ok(RestoreResult { restored_files: meta.files.len(), safety_backup })
+
+    let mismatched: Vec<String> = selected
+        .iter()
+        .filter(|f| !same_bytes(&dir.join(&f.stored), Path::new(&f.original)).unwrap_or(false))
+        .map(|f| f.original.clone())
+        .collect();
+    let result = RestoreResult {
+        restored_files: selected.len(),
+        verified_files: selected.len() - mismatched.len(),
+        mismatched,
+        safety_backup,
+    };
+    add_history(
+        root,
+        game,
+        RestoreRecord {
+            at: chrono::Local::now().to_rfc3339(),
+            backup_id: meta.id.clone(),
+            backup_created: meta.created.clone(),
+            files: result.restored_files,
+            partial: result.restored_files < meta.files.len(),
+            verified: result.mismatched.is_empty(),
+            safety_backup: result.safety_backup.clone(),
+        },
+    )
+    .context("the files were restored, but saving the restore history failed")?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -347,11 +490,34 @@ mod tests {
 
         std::fs::write(&a, "changed").unwrap();
         std::fs::write(&b, "changed").unwrap();
-        let r = restore(&root, "Test: Game", &m.id, &[live.clone()]).unwrap();
+        let r = restore(&root, "Test: Game", &m.id, &[live.clone()], None).unwrap();
         assert_eq!(r.restored_files, 2);
+        assert_eq!(r.verified_files, 2);
+        assert!(r.mismatched.is_empty());
         assert!(r.safety_backup.is_some());
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+        let h = restore_history(&root, "Test: Game");
+        assert_eq!(h.len(), 1);
+        assert!(h[0].verified && !h[0].partial && h[0].backup_id == m.id);
+
+        // Restore only one file: the other one is left exactly as it is.
+        std::fs::write(&a, "changed again").unwrap();
+        std::fs::write(&b, "changed again").unwrap();
+        let only = vec!["files/live/sub/b.sav".to_string()];
+        let r = restore(&root, "Test: Game", &m.id, &[live.clone()], Some(&only)).unwrap();
+        assert_eq!((r.restored_files, r.verified_files), (1, 1));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "changed again");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+        let safety = list(&root, "Test: Game").into_iter().find(|x| Some(&x.id) == r.safety_backup.as_ref()).unwrap();
+        assert_eq!(safety.files.len(), 1, "safety backup holds only the overwritten file");
+        assert!(restore_history(&root, "Test: Game")[0].partial);
+
+        // A selection with a file that isn't in the backup restores nothing.
+        let bad = vec!["files/live/nope.sav".to_string()];
+        assert!(restore(&root, "Test: Game", &m.id, &[], Some(&bad)).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "changed again");
+        assert_eq!(contents(&root, "Test: Game", &m.id).unwrap().len(), 2);
 
         // A fresh backup of the restored files counts as unchanged until a file changes.
         create(&root, "Test: Game", &[a.clone(), b.clone()], &[live.clone()], "manual").unwrap();
@@ -360,8 +526,9 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(&b, "new progress").unwrap();
         assert!(!unchanged_since_latest(&root, "Test: Game", &[a.clone(), b.clone()]));
-        assert_eq!(list(&root, "Test: Game").len(), 3);
-        assert_eq!(summarize_all(&root)["Test: Game"].count, 3);
+        // original + 2 safety backups + the fresh one
+        assert_eq!(list(&root, "Test: Game").len(), 4);
+        assert_eq!(summarize_all(&root)["Test: Game"].count, 4);
 
         let _ = std::fs::remove_dir_all(&tmp); // test's own temp folder
     }

@@ -141,18 +141,43 @@ pub fn link(root: &Path, clone_url: &str, branch: &str, auth: &Auth) -> anyhow::
 pub struct SyncStatus {
     pub is_repo: bool,
     pub remote: Option<String>,
+    /// Things waiting to be uploaded: new backups plus other changed files
+    /// (pending_backups + pending_other).
     pub pending_changes: usize,
+    /// Backup folders (`<game>/<timestamp>/`) not on GitHub yet.
+    pub pending_backups: usize,
+    /// Other changed files, e.g. a game's restore history.
+    pub pending_other: usize,
 }
 
 pub fn status(root: &Path) -> SyncStatus {
     let Ok(repo) = Repository::open(root) else {
-        return SyncStatus { is_repo: false, remote: None, pending_changes: 0 };
+        return SyncStatus { is_repo: false, remote: None, pending_changes: 0, pending_backups: 0, pending_other: 0 };
     };
     let remote = repo.find_remote("origin").ok().and_then(|r| r.url().ok().map(String::from));
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
-    let pending = repo.statuses(Some(&mut opts)).map(|s| s.len()).unwrap_or(0);
-    SyncStatus { is_repo: true, remote, pending_changes: pending }
+    // Git reports every file; group files inside `<game>/<timestamp>/` into one backup.
+    let mut backups = std::collections::HashSet::new();
+    let mut other = 0;
+    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
+        for s in statuses.iter() {
+            let path = s.path().unwrap_or_default();
+            let parts: Vec<&str> = path.split('/').collect();
+            if parts.len() >= 3 {
+                backups.insert(format!("{}/{}", parts[0], parts[1]));
+            } else {
+                other += 1;
+            }
+        }
+    }
+    SyncStatus {
+        is_repo: true,
+        remote,
+        pending_changes: backups.len() + other,
+        pending_backups: backups.len(),
+        pending_other: other,
+    }
 }
 
 fn current_branch(repo: &Repository) -> String {
@@ -337,6 +362,14 @@ mod tests {
         sync(&b, &auth, sig()).unwrap();
         assert!(b.join("GameA/2026-01-03_00-00-00/backup.json").exists());
         assert_eq!(status(&b).pending_changes, 0);
+
+        // One new backup with several files counts as one backup, not one per file.
+        for f in ["backup.json", "files/x/1.sav", "files/x/2.sav", "files/y/3.sav"] {
+            write(&b.join("GameC/2026-01-04_00-00-00").join(f), "c");
+        }
+        write(&b.join("GameC/restore-history.json"), "[]");
+        let st = status(&b);
+        assert_eq!((st.pending_backups, st.pending_other, st.pending_changes), (1, 1, 2));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

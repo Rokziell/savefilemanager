@@ -48,6 +48,20 @@ pub struct GameEntry {
     #[serde(rename = "installDir")]
     pub install_dir: BTreeMap<String, IgnoredAny>,
     pub steam: Option<SteamInfo>,
+    /// Launchers that sync this game's saves to their own cloud,
+    /// e.g. `cloud: { steam: true, gog: true }`.
+    pub cloud: BTreeMap<String, serde_yaml::Value>,
+}
+
+impl GameEntry {
+    /// Names of the launchers whose cloud syncs this game's saves.
+    pub fn cloud_launchers(&self) -> Vec<String> {
+        self.cloud
+            .iter()
+            .filter(|(_, v)| v.as_bool() == Some(true))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
 }
 
 pub type Manifest = BTreeMap<String, GameEntry>;
@@ -100,5 +114,6 @@ mod tests {
         let m = super::load(std::path::Path::new(&path)).unwrap();
         assert!(m.len() > 1000);
         assert!(m.contains_key("Axiom Verge"));
+        assert_eq!(m["Baldur's Gate 3"].cloud_launchers(), vec!["gog", "steam"]);
     }
 }

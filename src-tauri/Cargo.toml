@@ -1,6 +1,6 @@
 [package]
 name = "savefilemanager"
-version = "0.2.1"
+version = "0.2.2"
 description = "Keep all your game saves in one place"
 authors = ["Renato Mazzilli"]
 edition = "2024"

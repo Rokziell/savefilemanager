@@ -66,6 +66,8 @@ struct GameInfo {
     /// "manifest" | "custom" | "backup-only" (has backups, saves not found on this PC)
     source: String,
     steam_id: Option<u64>,
+    /// Launchers whose cloud also syncs this game's saves (e.g. "steam", "gog").
+    cloud: Vec<String>,
     save_paths: Vec<String>,
     file_count: usize,
     total_size: u64,
@@ -86,6 +88,7 @@ fn game_list(state: &AppState) -> Vec<GameInfo> {
                 name: g.name.clone(),
                 source: g.source.into(),
                 steam_id: g.steam_id,
+                cloud: g.cloud.clone(),
                 // Hide paths that sit inside another listed path.
                 save_paths: g
                     .save_paths
@@ -102,12 +105,18 @@ fn game_list(state: &AppState) -> Vec<GameInfo> {
             }
         })
         .collect();
+    let manifest = state.manifest.lock().unwrap().clone();
     for (name, s) in &summaries {
         if !games.contains_key(name) {
             out.push(GameInfo {
                 name: name.clone(),
                 source: "backup-only".into(),
                 steam_id: None,
+                cloud: manifest
+                    .as_ref()
+                    .and_then(|m| m.get(name))
+                    .map(|e| e.cloud_launchers())
+                    .unwrap_or_default(),
                 save_paths: vec![],
                 file_count: 0,
                 total_size: 0,
@@ -242,9 +251,24 @@ fn list_backups(state: State<AppState>, name: String) -> Vec<BackupInfo> {
 }
 
 #[tauri::command(async)]
-fn restore_backup(state: State<AppState>, name: String, id: String) -> CmdResult<backup::RestoreResult> {
+fn restore_backup(
+    state: State<AppState>,
+    name: String,
+    id: String,
+    files: Option<Vec<String>>,
+) -> CmdResult<backup::RestoreResult> {
     let roots = state.save_roots(&name);
-    backup::restore(&state.backup_root(), &name, &id, &roots).map_err(err)
+    backup::restore(&state.backup_root(), &name, &id, &roots, files.as_deref()).map_err(err)
+}
+
+#[tauri::command(async)]
+fn backup_contents(state: State<AppState>, name: String, id: String) -> CmdResult<Vec<backup::ContentEntry>> {
+    backup::contents(&state.backup_root(), &name, &id).map_err(err)
+}
+
+#[tauri::command(async)]
+fn restore_history(state: State<AppState>, name: String) -> Vec<backup::RestoreRecord> {
+    backup::restore_history(&state.backup_root(), &name)
 }
 
 #[tauri::command]
@@ -414,6 +438,8 @@ pub fn run() {
             backup_all,
             list_backups,
             restore_backup,
+            backup_contents,
+            restore_history,
             default_excludes,
             sync_status,
             sync_now,

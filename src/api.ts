@@ -44,6 +44,8 @@ export interface GameInfo {
   name: string;
   source: GameSource;
   steamId: number | null;
+  /** Launchers whose cloud also syncs these saves, e.g. ["gog", "steam"]. */
+  cloud: string[];
   savePaths: string[];
   fileCount: number;
   totalSize: number;
@@ -60,8 +62,29 @@ export interface BackupInfo {
   fileCount: number;
 }
 
+export interface ContentEntry {
+  /** Path inside the backup ("files/..."); also identifies the file when restoring. */
+  stored: string;
+  original: string;
+  size: number;
+  modified: string | null;
+}
+
+export interface RestoreRecord {
+  at: string;
+  backupId: string;
+  backupCreated: string;
+  files: number;
+  partial: boolean;
+  verified: boolean;
+  safetyBackup: string | null;
+}
+
 export interface RestoreResult {
   restoredFiles: number;
+  verifiedFiles: number;
+  /** Original paths of restored files that don't match the backup. */
+  mismatched: string[];
   safetyBackup: string | null;
 }
 
@@ -69,6 +92,8 @@ export interface SyncStatus {
   isRepo: boolean;
   remote: string | null;
   pendingChanges: number;
+  pendingBackups: number;
+  pendingOther: number;
   /** A GitHub sign-in is saved on this PC. */
   connected: boolean;
   github: GitHubLink | null;
@@ -85,8 +110,12 @@ export const api = {
   backupAll: () =>
     invoke<{ backedUp: number; unchanged: number; failed: string[] }>("backup_all"),
   listBackups: (name: string) => invoke<BackupInfo[]>("list_backups", { name }),
-  restoreBackup: (name: string, id: string) =>
-    invoke<RestoreResult>("restore_backup", { name, id }),
+  /** `files`: stored paths to restore; omit to restore the whole backup. */
+  restoreBackup: (name: string, id: string, files?: string[]) =>
+    invoke<RestoreResult>("restore_backup", { name, id, files: files ?? null }),
+  backupContents: (name: string, id: string) =>
+    invoke<ContentEntry[]>("backup_contents", { name, id }),
+  restoreHistory: (name: string) => invoke<RestoreRecord[]>("restore_history", { name }),
   defaultExcludes: () => invoke<string[]>("default_excludes"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncNow: () => invoke<string>("sync_now"),

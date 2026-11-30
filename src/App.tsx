@@ -7,10 +7,12 @@ import {
   formatDate,
   formatSize,
   GameInfo,
+  RestoreRecord,
   SyncStatus,
   timeAgo,
 } from "./api";
 import Settings from "./Settings";
+import RestoreDialog from "./RestoreDialog";
 import GitHubConnect from "./GitHubConnect";
 import { getVersion } from "@tauri-apps/api/app";
 import type { Update } from "@tauri-apps/plugin-updater";
@@ -38,6 +40,8 @@ export default function App() {
   const [games, setGames] = useState<GameInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [history, setHistory] = useState<RestoreRecord[]>([]);
+  const [restoring, setRestoring] = useState<BackupInfo | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [busy, setBusy] = useState<string | null>(null);
@@ -122,8 +126,13 @@ export default function App() {
   }, [scan]);
 
   useEffect(() => {
-    if (selected) api.listBackups(selected).then(setBackups);
-    else setBackups([]);
+    if (selected) {
+      api.listBackups(selected).then(setBackups);
+      api.restoreHistory(selected).then(setHistory);
+    } else {
+      setBackups([]);
+      setHistory([]);
+    }
   }, [selected, games]);
 
   const counts = useMemo(
@@ -188,24 +197,8 @@ export default function App() {
     }
   };
 
-  const restore = async (b: BackupInfo) => {
-    if (!game) return;
-    const ok = await ask(
-      `Restore the backup of "${game.name}" from ${formatDate(b.created)}?\n\n` +
-        `This copies ${b.fileCount} files back to their original locations, overwriting the current versions. ` +
-        `A safety backup of the files being overwritten is made first.\n\nClose the game before restoring.`,
-      { title: "Restore backup", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" },
-    );
-    if (!ok) return;
-    const r = await run(`Restoring ${game.name}…`, () => api.restoreBackup(game.name, b.id));
-    if (r) {
-      notify(
-        `Restored ${r.restoredFiles} files.` +
-          (r.safetyBackup ? ` Previous files saved as backup ${r.safetyBackup}.` : ""),
-      );
-      await scan();
-    }
-  };
+  /** Opens the "choose what to restore" window for a backup. */
+  const restore = (b: BackupInfo) => setRestoring(b);
 
   const syncNow = async () => {
     const msg = await run("Syncing backups with GitHub…", api.syncNow);
@@ -236,7 +229,22 @@ export default function App() {
             Back up all
           </button>
           {sync?.isRepo ? (
-            <button onClick={syncNow} disabled={!!busy} title={sync.remote ?? ""}>
+            <button
+              onClick={syncNow}
+              disabled={!!busy}
+              title={
+                sync.pendingChanges === 0
+                  ? "Everything is uploaded"
+                  : [
+                      sync.pendingBackups > 0 &&
+                        `${sync.pendingBackups} new ${sync.pendingBackups === 1 ? "backup" : "backups"}`,
+                      sync.pendingOther > 0 &&
+                        `${sync.pendingOther} other ${sync.pendingOther === 1 ? "change" : "changes"}`,
+                    ]
+                      .filter(Boolean)
+                      .join(" and ") + " to upload"
+              }
+            >
               Sync to GitHub
               {sync.pendingChanges > 0 && <span className="badge">{sync.pendingChanges}</span>}
             </button>
@@ -449,6 +457,26 @@ export default function App() {
                   </table>
                 )}
               </section>
+
+              {history.length > 0 && (
+                <section>
+                  <h3>Restore history</h3>
+                  <ul className="history">
+                    {history.slice(0, 5).map((h) => (
+                      <li key={h.at}>
+                        <span>{formatDate(h.at)}</span>
+                        <span>
+                          Restored the {formatDate(h.backupCreated)} backup ·{" "}
+                          {h.partial ? `${h.files} chosen files` : `all ${h.files} files`}
+                        </span>
+                        <span className={`tag ${h.verified ? "ok" : "warn"}`}>
+                          {h.verified ? "✓ Verified" : "⚠ Didn't match"}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
             </>
           )}
         </main>
@@ -488,6 +516,18 @@ export default function App() {
             setConfig(c);
             setSettingsOpen(false);
             scan();
+          }}
+        />
+      )}
+
+      {restoring && game && (
+        <RestoreDialog
+          game={game.name}
+          cloud={game.cloud}
+          backup={restoring}
+          onClose={(restored) => {
+            setRestoring(null);
+            if (restored) scan();
           }}
         />
       )}

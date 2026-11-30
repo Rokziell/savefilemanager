@@ -12,6 +12,8 @@ pub struct DetectedGame {
     pub name: String,
     pub source: &'static str, // "manifest" | "custom"
     pub steam_id: Option<u64>,
+    /// Launchers whose cloud also syncs these saves (e.g. "steam", "gog").
+    pub cloud: Vec<String>,
     /// Top-level save locations that matched (folders or files), for display.
     pub save_paths: BTreeSet<PathBuf>,
     /// Every individual file to back up.
@@ -403,6 +405,7 @@ pub fn scan(manifest: &Manifest, config: &Config) -> BTreeMap<String, DetectedGa
             name: name.clone(),
             source: "manifest",
             steam_id,
+            cloud: entry.cloud_launchers(),
             save_paths: BTreeSet::new(),
             files: BTreeSet::new(),
         };
@@ -424,6 +427,7 @@ pub fn scan(manifest: &Manifest, config: &Config) -> BTreeMap<String, DetectedGa
             name: cg.name.clone(),
             source: "custom",
             steam_id: None,
+            cloud: vec![],
             save_paths: BTreeSet::new(),
             files: BTreeSet::new(),
         });
