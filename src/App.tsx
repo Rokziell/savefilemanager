@@ -11,6 +11,10 @@ import {
   timeAgo,
 } from "./api";
 import Settings from "./Settings";
+import GitHubConnect from "./GitHubConnect";
+import { getVersion } from "@tauri-apps/api/app";
+import type { Update } from "@tauri-apps/plugin-updater";
+import { findUpdate, installUpdate } from "./updates";
 import "./App.css";
 
 type Filter = "all" | "never" | "outdated" | "backup-only";
@@ -40,6 +44,44 @@ export default function App() {
   const [toast, setToast] = useState<Toast>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [connect, setConnect] = useState<null | "full" | "repo">(null);
+  const [appVersion, setAppVersion] = useState("");
+  const [update, setUpdate] = useState<Update | null>(null);
+  const [updateHidden, setUpdateHidden] = useState(false);
+  /** null = not installing; NaN = installing, size unknown; 0..1 = progress */
+  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+
+  useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
+    // Quiet check on startup: being offline shouldn't bother anyone.
+    findUpdate().then(setUpdate).catch(() => {});
+  }, []);
+
+  const checkForUpdates = async () => {
+    try {
+      const u = await findUpdate();
+      setUpdate(u);
+      setUpdateHidden(false);
+      if (!u) notify(`You have the latest version (${appVersion}).`);
+    } catch (e) {
+      notify(`Couldn't check for updates: ${e}`, "error");
+    }
+  };
+
+  const doUpdate = async () => {
+    if (!update) return;
+    setUpdateProgress(NaN);
+    try {
+      await installUpdate(update, (f) => setUpdateProgress(f ?? NaN));
+    } catch (e) {
+      setUpdateProgress(null);
+      notify(`Update failed: ${e}`, "error");
+    }
+  };
+
+  const showPrompt = !!sync && !sync.isRepo && !sync.connected && !sync.promptDismissed;
+
+  const openConnect = () => setConnect(sync?.connected && !sync.isRepo ? "repo" : "full");
 
   const notify = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     setToast({ msg, kind });
@@ -166,9 +208,10 @@ export default function App() {
   };
 
   const syncNow = async () => {
-    const msg = await run("Syncing backups to GitHub…", api.syncNow);
+    const msg = await run("Syncing backups with GitHub…", api.syncNow);
     if (msg) notify(msg);
-    refreshSync();
+    // A sync can download backups made on other PCs.
+    await reloadList();
   };
 
   return (
@@ -192,19 +235,69 @@ export default function App() {
           <button onClick={backupAll} disabled={!!busy || counts.all === 0}>
             Back up all
           </button>
-          <button
-            onClick={syncNow}
-            disabled={!!busy || !sync?.isRepo}
-            title={sync?.isRepo ? sync.remote ?? "" : "The backup folder isn't a git repo yet"}
-          >
-            Sync to GitHub
-            {sync?.isRepo && sync.pendingChanges > 0 && <span className="badge">{sync.pendingChanges}</span>}
-          </button>
+          {sync?.isRepo ? (
+            <button onClick={syncNow} disabled={!!busy} title={sync.remote ?? ""}>
+              Sync to GitHub
+              {sync.pendingChanges > 0 && <span className="badge">{sync.pendingChanges}</span>}
+            </button>
+          ) : (
+            <button onClick={openConnect} disabled={!!busy || !sync}>
+              Connect GitHub
+            </button>
+          )}
           <button className="ghost" onClick={() => setSettingsOpen(true)} disabled={!config}>
             Settings
           </button>
         </div>
       </header>
+
+      {update && !updateHidden && (
+        <div className="prompt-banner update-banner">
+          {updateProgress === null ? (
+            <>
+              <span>
+                <strong>SaveFileManager {update.version} is available.</strong> You have{" "}
+                {appVersion}. The app restarts after updating.
+              </span>
+              <button className="primary small" onClick={doUpdate} disabled={!!busy}>
+                Update now
+              </button>
+              <button className="ghost small" onClick={() => setUpdateHidden(true)}>
+                Later
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="spinner" />
+              <span>
+                Updating to {update.version}…
+                {Number.isNaN(updateProgress) ? "" : ` ${Math.round(updateProgress * 100)}%`}
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {showPrompt && (
+        <div className="prompt-banner">
+          <span>
+            <strong>Keep your saves safe off this PC.</strong> Connect GitHub and every backup is
+            also stored in a private repo on your account, ready to restore on any PC.
+          </span>
+          <button className="primary small" onClick={() => setConnect("full")}>
+            Connect GitHub
+          </button>
+          <button
+            className="ghost small"
+            onClick={async () => {
+              await api.githubPromptDismiss().catch(() => {});
+              refreshSync();
+            }}
+          >
+            Not now
+          </button>
+        </div>
+      )}
 
       <div className="body">
         <aside className="sidebar">
@@ -381,12 +474,34 @@ export default function App() {
       {settingsOpen && config && (
         <Settings
           config={config}
+          sync={sync}
+          appVersion={appVersion}
+          onCheckUpdates={checkForUpdates}
+          onConnectGitHub={openConnect}
+          onDisconnected={() => {
+            notify("Disconnected from GitHub. Your repo and backups are unchanged.");
+            refreshSync();
+          }}
           notify={notify}
           onClose={() => setSettingsOpen(false)}
           onSaved={(c) => {
             setConfig(c);
             setSettingsOpen(false);
             scan();
+          }}
+        />
+      )}
+
+      {connect && (
+        <GitHubConnect
+          repoOnly={connect === "repo"}
+          onClose={(changed) => {
+            setConnect(null);
+            if (changed) {
+              api.getConfig().then(setConfig);
+              reloadList();
+            }
+            refreshSync();
           }}
         />
       )}

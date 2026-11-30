@@ -416,6 +416,52 @@ textarea:focus {
   }
 }
 
+/* Connect-GitHub prompt */
+.prompt-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+.prompt-banner > span {
+  flex: 1;
+}
+
+.connect .device-code {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin: 18px 0;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+.connect .device-code .mono {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+.connect-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+}
+.connect-ok {
+  color: var(--fresh);
+  font-weight: 600;
+}
+.connect-error {
+  color: var(--error-text);
+  background: var(--error-bg);
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+}
+
 /* Modal */
 .modal-backdrop {
   position: fixed;

@@ -10,6 +10,32 @@ export interface Config {
   extraGameRoots: string[];
   customGames: CustomGame[];
   excludePatterns: string[];
+  github: GitHubLink | null;
+  githubPromptDismissed: boolean;
+}
+
+export interface GitHubLink {
+  login: string;
+  userId: number;
+  repo: string | null;
+  repoUrl: string | null;
+}
+
+export interface DeviceCode {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface RepoInfo {
+  fullName: string;
+  cloneUrl: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  private: boolean;
+  created: boolean;
 }
 
 export type GameSource = "manifest" | "custom" | "backup-only";
@@ -43,6 +69,10 @@ export interface SyncStatus {
   isRepo: boolean;
   remote: string | null;
   pendingChanges: number;
+  /** A GitHub sign-in is saved on this PC. */
+  connected: boolean;
+  github: GitHubLink | null;
+  promptDismissed: boolean;
 }
 
 export const api = {
@@ -60,6 +90,14 @@ export const api = {
   defaultExcludes: () => invoke<string[]>("default_excludes"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncNow: () => invoke<string>("sync_now"),
+  githubLoginStart: () => invoke<DeviceCode>("github_login_start"),
+  githubLoginFinish: (code: DeviceCode) =>
+    invoke<{ login: string; id: number }>("github_login_finish", { code }),
+  githubLoginCancel: () => invoke<void>("github_login_cancel"),
+  githubSetupRepo: () =>
+    invoke<{ repo: RepoInfo; downloadedBackups: number }>("github_setup_repo"),
+  githubDisconnect: () => invoke<void>("github_disconnect"),
+  githubPromptDismiss: () => invoke<void>("github_prompt_dismiss"),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
 };
 

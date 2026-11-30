@@ -21,6 +21,20 @@ pub struct Config {
     /// Glob patterns (matched case-insensitively against full paths, with `/`
     /// separators) for files that are never backed up: logs, caches, dumps.
     pub exclude_patterns: Vec<String>,
+    /// Connected GitHub account (the token itself lives in Windows Credential Manager).
+    pub github: Option<GitHubLink>,
+    /// The user chose "Not now" on the connect-GitHub prompt.
+    pub github_prompt_dismissed: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubLink {
+    pub login: String,
+    pub user_id: u64,
+    /// e.g. "octocat/game-saves", once the repo is set up.
+    pub repo: Option<String>,
+    pub repo_url: Option<String>,
 }
 
 pub fn default_excludes() -> Vec<String> {
@@ -54,6 +68,8 @@ impl Default for Config {
             extra_game_roots: vec![],
             custom_games: vec![],
             exclude_patterns: default_excludes(),
+            github: None,
+            github_prompt_dismissed: false,
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "savefilemanager"
-version = "0.1.0"
+version = "0.2.1"
 description = "Keep all your game saves in one place"
 authors = ["Renato Mazzilli"]
 edition = "2024"
@@ -29,7 +29,11 @@ dirs = "7.0.0"
 anyhow = "1.0.105"
 tauri-plugin-dialog = "2.8.4"
 chrono = { version = "0.4.45", features = ["serde"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "form", "json", "native-tls"] }
+git2 = { version = "0.21.0", default-features = false, features = ["https", "vendored-libgit2"] }
+keyring = { version = "3", features = ["windows-native"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -1,11 +1,17 @@
 import { useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import { api, Config } from "./api";
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, Config, SyncStatus } from "./api";
 
 interface Props {
   config: Config;
+  sync: SyncStatus | null;
+  appVersion: string;
+  onCheckUpdates: () => Promise<void>;
   onClose: () => void;
   onSaved: (config: Config) => void;
+  onConnectGitHub: () => void;
+  onDisconnected: () => void;
   notify: (msg: string, kind?: "ok" | "error") => void;
 }
 
@@ -14,11 +20,22 @@ async function pickFolder(title: string): Promise<string | null> {
   return typeof picked === "string" ? picked : null;
 }
 
-export default function Settings({ config, onClose, onSaved, notify }: Props) {
+export default function Settings({
+  config,
+  sync,
+  appVersion,
+  onCheckUpdates,
+  onClose,
+  onSaved,
+  onConnectGitHub,
+  onDisconnected,
+  notify,
+}: Props) {
   const [draft, setDraft] = useState<Config>(structuredClone(config));
   const [newGameName, setNewGameName] = useState("");
   const [newGamePath, setNewGamePath] = useState("");
   const [updating, setUpdating] = useState(false);
+  const [checking, setChecking] = useState(false);
 
   const save = async () => {
     const cleaned = {
@@ -89,6 +106,61 @@ export default function Settings({ config, onClose, onSaved, notify }: Props) {
               Browse…
             </button>
           </div>
+        </section>
+
+        <section>
+          <h3>GitHub sync</h3>
+          {sync?.connected && sync.github ? (
+            <>
+              <p className="hint">
+                Signed in as <strong>@{sync.github.login}</strong>
+                {sync.github.repo && sync.github.repoUrl && (
+                  <>
+                    {" "}
+                    · backups go to{" "}
+                    <button className="link" onClick={() => openUrl(sync.github!.repoUrl!)}>
+                      {sync.github.repo}
+                    </button>
+                  </>
+                )}
+              </p>
+              <div className="row">
+                {!sync.github.repo && (
+                  <button className="primary" onClick={onConnectGitHub}>
+                    Set up repo
+                  </button>
+                )}
+                <button
+                  onClick={async () => {
+                    const ok = await ask(
+                      "Sign out of GitHub on this PC?\n\nYour game-saves repo and all backups stay as they are. You can connect again anytime.",
+                      { title: "Disconnect GitHub", kind: "warning", okLabel: "Disconnect" },
+                    );
+                    if (!ok) return;
+                    try {
+                      await api.githubDisconnect();
+                      onDisconnected();
+                    } catch (e) {
+                      notify(String(e), "error");
+                    }
+                  }}
+                >
+                  Disconnect
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="hint">
+                {sync?.isRepo
+                  ? `The backup folder syncs to ${sync.remote ?? "a git remote"} using this PC's Git sign-in. Connect GitHub to sign in from the app instead.`
+                  : "Keep a copy of every backup in a private repo on your GitHub account, and restore them on any PC."}
+              </p>
+              <button className="primary" onClick={onConnectGitHub}>
+                Connect GitHub
+              </button>
+            </>
+          )}
         </section>
 
         <section>
@@ -205,6 +277,23 @@ export default function Settings({ config, onClose, onSaved, notify }: Props) {
           </p>
           <button onClick={updateManifest} disabled={updating}>
             {updating ? "Updating…" : "Update database"}
+          </button>
+        </section>
+
+        <section>
+          <h3>App updates</h3>
+          <p className="hint">
+            You have version {appVersion || "…"}. The app checks for updates each time it starts.
+          </p>
+          <button
+            disabled={checking}
+            onClick={async () => {
+              setChecking(true);
+              await onCheckUpdates();
+              setChecking(false);
+            }}
+          >
+            {checking ? "Checking…" : "Check for updates"}
           </button>
         </section>
 

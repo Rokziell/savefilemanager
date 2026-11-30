@@ -1,5 +1,6 @@
 mod backup;
 mod config;
+mod github;
 mod manifest;
 mod scan;
 mod sync;
@@ -126,10 +127,24 @@ fn get_config(state: State<AppState>) -> Config {
 }
 
 #[tauri::command]
-fn set_config(state: State<AppState>, config: Config) -> CmdResult<()> {
+fn set_config(state: State<AppState>, mut config: Config) -> CmdResult<()> {
+    let mut current = state.config.lock().unwrap();
+    // The GitHub link is only changed by the GitHub commands, never by a
+    // (possibly stale) copy of the settings coming from the UI.
+    config.github = current.github.clone();
+    config.github_prompt_dismissed = current.github_prompt_dismissed;
     config.save(&state.config_path).map_err(err)?;
-    *state.config.lock().unwrap() = config;
+    *current = config;
     Ok(())
+}
+
+impl AppState {
+    fn update_config(&self, f: impl FnOnce(&mut Config)) -> anyhow::Result<Config> {
+        let mut cfg = self.config.lock().unwrap();
+        f(&mut cfg);
+        cfg.save(&self.config_path)?;
+        Ok(cfg.clone())
+    }
 }
 
 #[tauri::command(async)]
@@ -237,14 +252,119 @@ fn default_excludes() -> Vec<String> {
     config::default_excludes()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncInfo {
+    #[serde(flatten)]
+    status: sync::SyncStatus,
+    /// A GitHub sign-in is saved on this PC.
+    connected: bool,
+    github: Option<config::GitHubLink>,
+    prompt_dismissed: bool,
+}
+
 #[tauri::command(async)]
-fn sync_status(state: State<AppState>) -> sync::SyncStatus {
-    sync::status(&state.backup_root())
+fn sync_status(state: State<AppState>) -> SyncInfo {
+    let cfg = state.config.lock().unwrap().clone();
+    SyncInfo {
+        status: sync::status(Path::new(&cfg.backup_root)),
+        connected: github::is_connected(),
+        github: cfg.github,
+        prompt_dismissed: cfg.github_prompt_dismissed,
+    }
 }
 
 #[tauri::command(async)]
 fn sync_now(state: State<AppState>) -> CmdResult<String> {
-    sync::sync(&state.backup_root()).map_err(err)
+    let cfg = state.config.lock().unwrap().clone();
+    let auth = match github::saved_token() {
+        Some(t) => sync::Auth::Token(t),
+        None => sync::Auth::System,
+    };
+    let signature = cfg.github.as_ref().and_then(|g| {
+        let acct = github::Account { login: g.login.clone(), id: g.user_id };
+        git2::Signature::now(&acct.login, &acct.noreply_email()).ok()
+    });
+    sync::sync(Path::new(&cfg.backup_root), &auth, signature).map_err(err)
+}
+
+#[tauri::command(async)]
+fn github_login_start() -> CmdResult<github::DeviceCode> {
+    github::start_login().map_err(err)
+}
+
+#[tauri::command(async)]
+fn github_login_finish(state: State<AppState>, code: github::DeviceCode) -> CmdResult<github::Account> {
+    let acct = github::finish_login(code).map_err(err)?;
+    let a = acct.clone();
+    state
+        .update_config(move |c| {
+            let same_user = c.github.as_ref().is_some_and(|g| g.user_id == a.id);
+            if !same_user {
+                c.github = Some(config::GitHubLink { login: a.login, user_id: a.id, repo: None, repo_url: None });
+            }
+        })
+        .map_err(err)?;
+    Ok(acct)
+}
+
+#[tauri::command]
+fn github_login_cancel() {
+    github::CANCEL_LOGIN.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupResult {
+    repo: github::RepoInfo,
+    downloaded_backups: usize,
+}
+
+/// Finds or creates the user's private game-saves repo and links the backup folder to it.
+#[tauri::command(async)]
+fn github_setup_repo(state: State<AppState>) -> CmdResult<SetupResult> {
+    let token = github::saved_token().ok_or("Connect GitHub first.")?;
+    let link = state.config.lock().unwrap().github.clone().ok_or("Connect GitHub first.")?;
+    let repo = github::find_or_create_repo(&token, &link.login).map_err(err)?;
+
+    let root = state.backup_root();
+    let auth = sync::Auth::Token(token);
+    // A repo created a moment ago can take a few seconds to become fetchable.
+    let mut attempt = 0;
+    let linked = loop {
+        match sync::link(&root, &repo.clone_url, &repo.default_branch, &auth) {
+            Ok(r) => break r,
+            Err(_) if repo.created && attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(err(e)),
+        }
+    };
+
+    let (name, url) = (repo.full_name.clone(), repo.html_url.clone());
+    state
+        .update_config(move |c| {
+            if let Some(g) = c.github.as_mut() {
+                g.repo = Some(name);
+                g.repo_url = Some(url);
+            }
+        })
+        .map_err(err)?;
+    Ok(SetupResult { repo, downloaded_backups: linked.downloaded_backups })
+}
+
+/// Forgets the GitHub sign-in on this PC. The repo and all backups stay.
+#[tauri::command(async)]
+fn github_disconnect(state: State<AppState>) -> CmdResult<()> {
+    github::forget_token().map_err(err)?;
+    state.update_config(|c| c.github = None).map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn github_prompt_dismiss(state: State<AppState>) -> CmdResult<()> {
+    state.update_config(|c| c.github_prompt_dismissed = true).map(|_| ()).map_err(err)
 }
 
 /// Opens a folder (or the folder containing a file) in Explorer.
@@ -265,6 +385,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
@@ -295,6 +417,12 @@ pub fn run() {
             default_excludes,
             sync_status,
             sync_now,
+            github_login_start,
+            github_login_finish,
+            github_login_cancel,
+            github_setup_repo,
+            github_disconnect,
+            github_prompt_dismiss,
             open_folder,
         ])
         .run(tauri::generate_context!())
