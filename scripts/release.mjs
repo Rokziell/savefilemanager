@@ -20,7 +20,10 @@ const REPO = "Rokziell/savefilemanager";
 const root = join(import.meta.dirname, "..");
 
 function run(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { cwd: root, stdio: "inherit", shell: process.platform === "win32", ...opts });
+  // npm is a .cmd script on Windows and needs a shell; everything else runs
+  // directly, so arguments with spaces (title, notes) reach it intact.
+  const shell = cmd === "npm" && process.platform === "win32";
+  return execFileSync(cmd, args, { cwd: root, stdio: "inherit", shell, ...opts });
 }
 function output(cmd, args) {
   return execFileSync(cmd, args, { cwd: root, encoding: "utf8" }).trim();
