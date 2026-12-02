@@ -1,13 +1,16 @@
 import { useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, Config, SyncStatus } from "./api";
+import { api, CleanupConfig, Config, SyncStatus } from "./api";
+import { describeRule, RuleEditor } from "./Cleanup";
 
 interface Props {
   config: Config;
   sync: SyncStatus | null;
   appVersion: string;
   onCheckUpdates: () => Promise<void>;
+  /** Previews, asks, saves. Resolves false if the user cancelled. */
+  onSaveCleanup: (cleanup: CleanupConfig) => Promise<boolean>;
   onClose: () => void;
   onSaved: (config: Config) => void;
   onConnectGitHub: () => void;
@@ -25,6 +28,7 @@ export default function Settings({
   sync,
   appVersion,
   onCheckUpdates,
+  onSaveCleanup,
   onClose,
   onSaved,
   onConnectGitHub,
@@ -43,6 +47,11 @@ export default function Settings({
       excludePatterns: draft.excludePatterns.map((p) => p.trim()).filter(Boolean),
     };
     try {
+      // Cleanup settings first: if they would remove backups the user is asked,
+      // and cancelling there leaves Settings open with nothing saved.
+      if (JSON.stringify(draft.cleanup) !== JSON.stringify(config.cleanup)) {
+        if (!(await onSaveCleanup(draft.cleanup))) return;
+      }
       await api.setConfig(cleaned);
       onSaved(cleaned);
     } catch (e) {
@@ -159,6 +168,54 @@ export default function Settings({
               <button className="primary" onClick={onConnectGitHub}>
                 Connect GitHub
               </button>
+            </>
+          )}
+        </section>
+
+        <section>
+          <h3>Old backups</h3>
+          <p className="hint">
+            Remove old backups automatically after each new one. The newest backup of a game is
+            always kept. Games can have their own setting (open the game, "Old backups").
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={draft.cleanup.enabled}
+              onChange={(e) => setDraft({ ...draft, cleanup: { ...draft.cleanup, enabled: e.target.checked } })}
+            />
+            Automatically remove old backups
+          </label>
+          <RuleEditor
+            rule={draft.cleanup.rule}
+            disabled={!draft.cleanup.enabled}
+            onChange={(rule) => setDraft({ ...draft, cleanup: { ...draft.cleanup, rule } })}
+          />
+          {Object.keys(draft.cleanup.games).length > 0 && (
+            <>
+              <p className="hint">Games with their own setting:</p>
+              <ul className="plain-list">
+                {Object.entries(draft.cleanup.games).map(([name, g]) => (
+                  <li key={name}>
+                    <div>
+                      <strong>{name}</strong>
+                      <div className="dim">
+                        {g.mode === "off" ? "Keep every backup" : describeRule(g)}
+                      </div>
+                    </div>
+                    <button
+                      className="ghost small"
+                      onClick={() => {
+                        const games = { ...draft.cleanup.games };
+                        delete games[name];
+                        setDraft({ ...draft, cleanup: { ...draft.cleanup, games } });
+                      }}
+                    >
+                      Use default
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </>
           )}
         </section>

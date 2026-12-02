@@ -141,30 +141,36 @@ pub fn link(root: &Path, clone_url: &str, branch: &str, auth: &Auth) -> anyhow::
 pub struct SyncStatus {
     pub is_repo: bool,
     pub remote: Option<String>,
-    /// Things waiting to be uploaded: new backups plus other changed files
-    /// (pending_backups + pending_other).
+    /// Things waiting to be uploaded: new and removed backups plus other
+    /// changed files (pending_backups + pending_removed + pending_other).
     pub pending_changes: usize,
     /// Backup folders (`<game>/<timestamp>/`) not on GitHub yet.
     pub pending_backups: usize,
+    /// Backup folders removed here (cleanup) but still on GitHub.
+    pub pending_removed: usize,
     /// Other changed files, e.g. a game's restore history.
     pub pending_other: usize,
 }
 
 pub fn status(root: &Path) -> SyncStatus {
     let Ok(repo) = Repository::open(root) else {
-        return SyncStatus { is_repo: false, remote: None, pending_changes: 0, pending_backups: 0, pending_other: 0 };
+        return SyncStatus { is_repo: false, remote: None, pending_changes: 0, pending_backups: 0, pending_removed: 0, pending_other: 0 };
     };
     let remote = repo.find_remote("origin").ok().and_then(|r| r.url().ok().map(String::from));
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
     // Git reports every file; group files inside `<game>/<timestamp>/` into one backup.
     let mut backups = std::collections::HashSet::new();
+    let mut removed = std::collections::HashSet::new();
     let mut other = 0;
     if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
         for s in statuses.iter() {
             let path = s.path().unwrap_or_default();
             let parts: Vec<&str> = path.split('/').collect();
-            if parts.len() >= 3 {
+            let gone = s.status().intersects(git2::Status::WT_DELETED | git2::Status::INDEX_DELETED);
+            if parts.len() >= 3 && gone {
+                removed.insert(format!("{}/{}", parts[0], parts[1]));
+            } else if parts.len() >= 3 {
                 backups.insert(format!("{}/{}", parts[0], parts[1]));
             } else {
                 other += 1;
@@ -174,8 +180,9 @@ pub fn status(root: &Path) -> SyncStatus {
     SyncStatus {
         is_repo: true,
         remote,
-        pending_changes: backups.len() + other,
+        pending_changes: backups.len() + removed.len() + other,
         pending_backups: backups.len(),
+        pending_removed: removed.len(),
         pending_other: other,
     }
 }
@@ -187,6 +194,26 @@ fn current_branch(repo: &Repository) -> String {
         .and_then(|h| h.symbolic_target().ok().flatten().map(String::from))
         .and_then(|t| t.strip_prefix("refs/heads/").map(String::from))
         .unwrap_or_else(|| "main".into())
+}
+
+/// Which of `paths` (relative to the backup folder, `/` separators) are on
+/// GitHub, as of the last sync. None if the folder isn't linked to a remote.
+pub fn on_remote(root: &Path, paths: &[String]) -> Option<std::collections::HashSet<String>> {
+    let repo = Repository::open(root).ok()?;
+    repo.find_remote("origin").ok()?;
+    let mut found = std::collections::HashSet::new();
+    let tree = repo
+        .find_reference(&format!("refs/remotes/origin/{}", current_branch(&repo)))
+        .ok()
+        .and_then(|r| r.peel_to_tree().ok());
+    if let Some(tree) = tree {
+        for p in paths {
+            if tree.get_path(Path::new(p)).is_ok() {
+                found.insert(p.clone());
+            }
+        }
+    }
+    Some(found)
 }
 
 /// Commits new backups, merges in backups pushed from other PCs, and pushes.
@@ -370,6 +397,21 @@ mod tests {
         write(&b.join("GameC/restore-history.json"), "[]");
         let st = status(&b);
         assert_eq!((st.pending_backups, st.pending_other, st.pending_changes), (1, 1, 2));
+        let c = vec!["GameC/2026-01-04_00-00-00/backup.json".to_string()];
+        assert!(on_remote(&b, &c).unwrap().is_empty(), "not on GitHub before syncing");
+        assert!(on_remote(&tmp.join("not-a-repo"), &c).is_none());
+
+        // A backup removed by cleanup counts as one removal, and syncing removes
+        // it on GitHub and then on the other PC too.
+        sync(&b, &auth, sig()).unwrap();
+        assert_eq!(on_remote(&b, &c).unwrap().len(), 1, "on GitHub after syncing");
+        std::fs::remove_dir_all(b.join("GameC/2026-01-04_00-00-00")).unwrap();
+        let st = status(&b);
+        assert_eq!((st.pending_backups, st.pending_removed, st.pending_changes), (0, 1, 1));
+        sync(&b, &auth, sig()).unwrap();
+        sync(&a, &auth, sig()).unwrap();
+        assert!(!a.join("GameC/2026-01-04_00-00-00").exists());
+        assert!(a.join("GameC/restore-history.json").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

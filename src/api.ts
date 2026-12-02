@@ -12,6 +12,43 @@ export interface Config {
   excludePatterns: string[];
   github: GitHubLink | null;
   githubPromptDismissed: boolean;
+  cleanup: CleanupConfig;
+}
+
+export interface CleanupRule {
+  /** The newest N regular backups are always kept. */
+  keepLatest: number;
+  /** Also keep the newest backup of each of the last N calendar weeks. */
+  keepWeekly: number;
+  /** "Before restore" safety backups are kept for N days. */
+  keepSafetyDays: number;
+}
+
+/** A game's own setting; games without one follow the default. */
+export type GameCleanup = { mode: "off" } | ({ mode: "custom" } & CleanupRule);
+
+export interface CleanupConfig {
+  /** The default rule applies to games without their own setting. */
+  enabled: boolean;
+  rule: CleanupRule;
+  games: Record<string, GameCleanup>;
+}
+
+/** A backup the cleanup rule would remove. */
+export interface CleanupItem {
+  game: string;
+  id: string;
+  created: string;
+  reason: string;
+  totalSize: number;
+  /** On GitHub as of the last sync; null when GitHub sync isn't set up. */
+  onGithub: boolean | null;
+}
+
+export interface CleanupResult {
+  removed: number;
+  freed: number;
+  failed: string[];
 }
 
 export interface GitHubLink {
@@ -93,6 +130,8 @@ export interface SyncStatus {
   remote: string | null;
   pendingChanges: number;
   pendingBackups: number;
+  /** Backups removed by cleanup, still to be removed on GitHub. */
+  pendingRemoved: number;
   pendingOther: number;
   /** A GitHub sign-in is saved on this PC. */
   connected: boolean;
@@ -106,9 +145,28 @@ export const api = {
   scanGames: () => invoke<GameInfo[]>("scan_games"),
   listGames: () => invoke<GameInfo[]>("list_games"),
   updateManifest: () => invoke<number>("update_manifest"),
-  backupGame: (name: string) => invoke<BackupInfo>("backup_game", { name }),
+  backupGame: (name: string) =>
+    invoke<{
+      fileCount: number;
+      totalSize: number;
+      cleanedUp: number;
+      freed: number;
+      cleanupWaiting: CleanupItem[];
+    }>(
+      "backup_game",
+      { name },
+    ),
   backupAll: () =>
-    invoke<{ backedUp: number; unchanged: number; failed: string[] }>("backup_all"),
+    invoke<{
+      backedUp: number;
+      unchanged: number;
+      failed: string[];
+      cleanedUp: number;
+      freed: number;
+      cleanupWaiting: CleanupItem[];
+    }>(
+      "backup_all",
+    ),
   listBackups: (name: string) => invoke<BackupInfo[]>("list_backups", { name }),
   /** `files`: stored paths to restore; omit to restore the whole backup. */
   restoreBackup: (name: string, id: string, files?: string[]) =>
@@ -116,6 +174,17 @@ export const api = {
   backupContents: (name: string, id: string) =>
     invoke<ContentEntry[]>("backup_contents", { name, id }),
   restoreHistory: (name: string) => invoke<RestoreRecord[]>("restore_history", { name }),
+  /** What these settings would remove now; nothing is removed. */
+  cleanupPreview: (cleanup: CleanupConfig) => invoke<CleanupItem[]>("cleanup_preview", { cleanup }),
+  /**
+   * Saves the settings and removes the confirmed backups. With
+   * `requireOnGithub`, backups still not on GitHub are kept.
+   */
+  cleanupSave: (cleanup: CleanupConfig, confirmed: CleanupItem[], requireOnGithub = false) =>
+    invoke<CleanupResult>("cleanup_save", { cleanup, confirmed, requireOnGithub }),
+  /** Removes confirmed backups with the saved settings (held-back automatic cleanup). */
+  cleanupRun: (confirmed: CleanupItem[], requireOnGithub: boolean) =>
+    invoke<CleanupResult>("cleanup_run", { confirmed, requireOnGithub }),
   defaultExcludes: () => invoke<string[]>("default_excludes"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncNow: () => invoke<string>("sync_now"),

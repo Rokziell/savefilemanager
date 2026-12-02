@@ -4,9 +4,9 @@
 //! Older backups stored full mirrored paths (`files/C/Users/...`); restore reads
 //! the `stored` path from backup.json, so both layouts restore the same way.
 //!
-//! Backups are only ever added, never deleted, and restore only writes the files
-//! contained in the backup. The one exception: a backup that fails partway
-//! removes its own half-written folder.
+//! Backups are only removed by the cleanup rule the user turns on (see cleanup.rs).
+//! Restore only writes the files contained in the backup. A backup that fails
+//! partway removes its own half-written folder.
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -123,7 +123,7 @@ fn copy_file(src: &Path, dest: &Path) -> std::io::Result<u64> {
     }
 }
 
-fn game_dir(root: &Path, game: &str) -> PathBuf {
+pub(crate) fn game_dir(root: &Path, game: &str) -> PathBuf {
     root.join(safe_name(game))
 }
 
@@ -197,7 +197,7 @@ pub fn list(root: &Path, game: &str) -> Vec<BackupMeta> {
     list_dir(&game_dir(root, game))
 }
 
-fn list_dir(dir: &Path) -> Vec<BackupMeta> {
+pub(crate) fn list_dir(dir: &Path) -> Vec<BackupMeta> {
     let mut out: Vec<BackupMeta> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

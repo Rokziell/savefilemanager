@@ -25,6 +25,57 @@ pub struct Config {
     pub github: Option<GitHubLink>,
     /// The user chose "Not now" on the connect-GitHub prompt.
     pub github_prompt_dismissed: bool,
+    /// Automatic removal of old backups (off unless the user turns it on).
+    pub cleanup: CleanupConfig,
+}
+
+/// How many backups of a game to keep. Everything else may be removed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CleanupRule {
+    /// The newest N regular backups are always kept.
+    pub keep_latest: u32,
+    /// Also keep the newest backup of each of the last N calendar weeks.
+    pub keep_weekly: u32,
+    /// "Before restore" safety backups are kept for N days.
+    pub keep_safety_days: u32,
+}
+
+impl Default for CleanupRule {
+    fn default() -> Self {
+        Self { keep_latest: 10, keep_weekly: 8, keep_safety_days: 30 }
+    }
+}
+
+/// A game's own cleanup setting. Games without one follow the default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum GameCleanup {
+    /// Never remove this game's backups.
+    Off,
+    /// Use this rule, even when the default cleanup is off.
+    Custom(CleanupRule),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CleanupConfig {
+    /// The default rule applies to games without their own setting.
+    pub enabled: bool,
+    pub rule: CleanupRule,
+    /// Per-game settings, by game name.
+    pub games: std::collections::BTreeMap<String, GameCleanup>,
+}
+
+impl CleanupConfig {
+    /// The rule for `game`, or None if its backups are never removed.
+    pub fn rule_for(&self, game: &str) -> Option<CleanupRule> {
+        match self.games.get(game) {
+            Some(GameCleanup::Off) => None,
+            Some(GameCleanup::Custom(r)) => Some(*r),
+            None => self.enabled.then_some(self.rule),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -70,6 +121,7 @@ impl Default for Config {
             exclude_patterns: default_excludes(),
             github: None,
             github_prompt_dismissed: false,
+            cleanup: CleanupConfig::default(),
         }
     }
 }

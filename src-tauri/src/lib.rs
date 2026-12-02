@@ -1,4 +1,5 @@
 mod backup;
+mod cleanup;
 mod config;
 mod github;
 mod manifest;
@@ -142,6 +143,8 @@ fn set_config(state: State<AppState>, mut config: Config) -> CmdResult<()> {
     // (possibly stale) copy of the settings coming from the UI.
     config.github = current.github.clone();
     config.github_prompt_dismissed = current.github_prompt_dismissed;
+    // Cleanup settings are saved by `cleanup_save`, after the user confirms.
+    config.cleanup = current.cleanup.clone();
     config.save(&state.config_path).map_err(err)?;
     *current = config;
     Ok(())
@@ -180,10 +183,60 @@ fn update_manifest(state: State<AppState>) -> CmdResult<usize> {
     Ok(n)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupGameResult {
+    file_count: usize,
+    total_size: u64,
+    /// Old backups removed afterwards by the cleanup rule.
+    cleaned_up: usize,
+    freed: u64,
+    /// Old backups the rule would remove, held back because some of them
+    /// aren't on GitHub yet; the app asks the user what to do.
+    cleanup_waiting: Vec<cleanup::CleanupItem>,
+}
+
+struct AutoCleanup {
+    done: cleanup::CleanupResult,
+    waiting: Vec<cleanup::CleanupItem>,
+}
+
+impl AppState {
+    /// Applies the user's cleanup rule to one game, after a new backup. If any
+    /// backup it would remove isn't on GitHub yet, nothing is removed and the
+    /// planned removals are returned for the user to decide.
+    fn auto_cleanup(&self, game: &str) -> AutoCleanup {
+        let cfg = self.config.lock().unwrap().cleanup.clone();
+        let mut out = AutoCleanup { done: Default::default(), waiting: vec![] };
+        if cfg.rule_for(game).is_none() {
+            return out;
+        }
+        let root = self.backup_root();
+        let planned: Vec<_> = cleanup::plan(&root, &cfg, chrono::Local::now())
+            .into_iter()
+            .filter(|i| i.game == game)
+            .collect();
+        if planned.iter().any(|i| i.on_github == Some(false)) {
+            out.waiting = planned;
+        } else if !planned.is_empty() {
+            out.done = cleanup::apply(&root, &cfg, Some(&planned), Some(game), false);
+        }
+        out
+    }
+}
+
 #[tauri::command(async)]
-fn backup_game(state: State<AppState>, name: String) -> CmdResult<backup::BackupMeta> {
+fn backup_game(state: State<AppState>, name: String) -> CmdResult<BackupGameResult> {
     let (files, roots) = state.game_files(&name).map_err(err)?;
-    backup::create(&state.backup_root(), &name, &files, &roots, "manual").map_err(err)
+    let meta = backup::create(&state.backup_root(), &name, &files, &roots, "manual").map_err(err)?;
+    let c = state.auto_cleanup(&name);
+    Ok(BackupGameResult {
+        file_count: meta.files.len(),
+        total_size: meta.total_size,
+        cleaned_up: c.done.removed,
+        freed: c.done.freed,
+        cleanup_waiting: c.waiting,
+    })
 }
 
 #[derive(Serialize)]
@@ -193,6 +246,11 @@ struct BackupAllResult {
     /// Games whose saves haven't changed since their newest backup.
     unchanged: usize,
     failed: Vec<String>,
+    /// Old backups removed afterwards by the cleanup rule.
+    cleaned_up: usize,
+    freed: u64,
+    /// Held back because some aren't on GitHub yet (see BackupGameResult).
+    cleanup_waiting: Vec<cleanup::CleanupItem>,
 }
 
 #[tauri::command(async)]
@@ -211,14 +269,21 @@ fn backup_all(state: State<AppState>) -> BackupAllResult {
             )
         })
         .collect();
-    let mut result = BackupAllResult { backed_up: 0, unchanged: 0, failed: vec![] };
+    let mut result = BackupAllResult { backed_up: 0, unchanged: 0, failed: vec![], cleaned_up: 0, freed: 0, cleanup_waiting: vec![] };
     for (name, files, roots) in games {
         if backup::unchanged_since_latest(&root, &name, &files) {
             result.unchanged += 1;
             continue;
         }
         match backup::create(&root, &name, &files, &roots, "manual") {
-            Ok(_) => result.backed_up += 1,
+            Ok(_) => {
+                result.backed_up += 1;
+                let c = state.auto_cleanup(&name);
+                result.cleaned_up += c.done.removed;
+                result.freed += c.done.freed;
+                result.failed.extend(c.done.failed.into_iter().map(|f| format!("Cleanup of {f}")));
+                result.cleanup_waiting.extend(c.waiting);
+            }
             Err(e) => result.failed.push(format!("{name}: {e:#}")),
         }
     }
@@ -269,6 +334,42 @@ fn backup_contents(state: State<AppState>, name: String, id: String) -> CmdResul
 #[tauri::command(async)]
 fn restore_history(state: State<AppState>, name: String) -> Vec<backup::RestoreRecord> {
     backup::restore_history(&state.backup_root(), &name)
+}
+
+/// What the given cleanup settings would remove right now (nothing is removed).
+#[tauri::command(async)]
+fn cleanup_preview(state: State<AppState>, cleanup: config::CleanupConfig) -> Vec<cleanup::CleanupItem> {
+    cleanup::plan(&state.backup_root(), &cleanup, chrono::Local::now())
+}
+
+/// Saves the cleanup settings, then removes the backups the user confirmed in
+/// the preview (only those that the new settings still say to remove).
+/// `require_on_github`: keep any that still aren't on GitHub (used after
+/// "Sync, then remove", in case the sync didn't upload them).
+#[tauri::command(async)]
+fn cleanup_save(
+    state: State<AppState>,
+    cleanup: config::CleanupConfig,
+    confirmed: Vec<cleanup::CleanupItem>,
+    require_on_github: bool,
+) -> CmdResult<cleanup::CleanupResult> {
+    let saved = state.update_config(|c| c.cleanup = cleanup).map_err(err)?;
+    if confirmed.is_empty() {
+        return Ok(cleanup::CleanupResult::default());
+    }
+    Ok(cleanup::apply(&state.backup_root(), &saved.cleanup, Some(&confirmed), None, require_on_github))
+}
+
+/// Removes confirmed backups using the saved settings: the automatic cleanup
+/// that was held back because some backups weren't on GitHub.
+#[tauri::command(async)]
+fn cleanup_run(
+    state: State<AppState>,
+    confirmed: Vec<cleanup::CleanupItem>,
+    require_on_github: bool,
+) -> cleanup::CleanupResult {
+    let cfg = state.config.lock().unwrap().cleanup.clone();
+    cleanup::apply(&state.backup_root(), &cfg, Some(&confirmed), None, require_on_github)
 }
 
 #[tauri::command]
@@ -441,6 +542,9 @@ pub fn run() {
             backup_contents,
             restore_history,
             default_excludes,
+            cleanup_preview,
+            cleanup_save,
+            cleanup_run,
             sync_status,
             sync_now,
             github_login_start,

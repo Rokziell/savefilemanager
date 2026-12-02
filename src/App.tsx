@@ -3,6 +3,8 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import {
   api,
   BackupInfo,
+  CleanupConfig,
+  CleanupItem,
   Config,
   formatDate,
   formatSize,
@@ -14,6 +16,7 @@ import {
 import Settings from "./Settings";
 import RestoreDialog from "./RestoreDialog";
 import GitHubConnect from "./GitHubConnect";
+import { CleanupConfirm, GameCleanupSection } from "./Cleanup";
 import { getVersion } from "@tauri-apps/api/app";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { findUpdate, installUpdate } from "./updates";
@@ -54,6 +57,16 @@ export default function App() {
   const [updateHidden, setUpdateHidden] = useState(false);
   /** null = not installing; NaN = installing, size unknown; 0..1 = progress */
   const [updateProgress, setUpdateProgress] = useState<number | null>(null);
+  /**
+   * Backups waiting for the user to confirm their removal: from new cleanup
+   * settings, or held back from the automatic cleanup (not on GitHub yet).
+   */
+  const [cleanupAsk, setCleanupAsk] = useState<
+    | { kind: "settings"; cleanup: CleanupConfig; items: CleanupItem[]; resolve: (saved: boolean) => void }
+    | { kind: "auto"; items: CleanupItem[] }
+    | null
+  >(null);
+  const [cleanupBusy, setCleanupBusy] = useState<string | null>(null);
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
@@ -164,11 +177,84 @@ export default function App() {
 
   const game = games.find((g) => g.name === selected) ?? null;
 
+  const cleanedNote = (n: number, freed: number) =>
+    n > 0 ? ` Removed ${n} old ${n === 1 ? "backup" : "backups"} (${formatSize(freed)}).` : "";
+
   const backupOne = async (name: string) => {
     const b = await run(`Backing up ${name}…`, () => api.backupGame(name));
     if (b) {
-      notify(`Backed up ${name}: ${b.fileCount} files, ${formatSize(b.totalSize)}.`);
+      notify(
+        `Backed up ${name}: ${b.fileCount} files, ${formatSize(b.totalSize)}.` +
+          cleanedNote(b.cleanedUp, b.freed),
+      );
       await reloadList();
+      if (b.cleanupWaiting.length) setCleanupAsk({ kind: "auto", items: b.cleanupWaiting });
+    }
+  };
+
+  /**
+   * Saves new cleanup settings. If they would remove backups right away, the
+   * user sees the list first; resolves false if they cancel (nothing saved).
+   */
+  const saveCleanup = async (cleanup: CleanupConfig): Promise<boolean> => {
+    try {
+      const items = await api.cleanupPreview(cleanup);
+      if (items.length === 0) {
+        await api.cleanupSave(cleanup, []);
+        setConfig((c) => (c ? { ...c, cleanup } : c));
+        notify("Cleanup setting saved. No backups need removing right now.");
+        return true;
+      }
+      return await new Promise<boolean>((resolve) =>
+        setCleanupAsk({ kind: "settings", cleanup, items, resolve }),
+      );
+    } catch (e) {
+      notify(String(e), "error");
+      return false;
+    }
+  };
+
+  /** The user confirmed the removal, optionally syncing with GitHub first. */
+  const confirmCleanup = async (syncFirst: boolean) => {
+    if (!cleanupAsk) return;
+    if (syncFirst) {
+      setCleanupBusy("Syncing with GitHub…");
+      try {
+        await api.syncNow();
+      } catch (e) {
+        // Nothing removed; the dialog stays open so the user can decide again.
+        notify(`Sync failed, so no backups were removed:\n${String(e)}`, "error");
+        setCleanupBusy(null);
+        refreshSync();
+        return;
+      }
+    }
+    setCleanupBusy("Removing old backups…");
+    try {
+      const r =
+        cleanupAsk.kind === "settings"
+          ? await api.cleanupSave(cleanupAsk.cleanup, cleanupAsk.items, syncFirst)
+          : await api.cleanupRun(cleanupAsk.items, syncFirst);
+      if (cleanupAsk.kind === "settings") {
+        const cleanup = cleanupAsk.cleanup;
+        setConfig((c) => (c ? { ...c, cleanup } : c));
+        cleanupAsk.resolve(true);
+      }
+      notify(
+        (cleanupAsk.kind === "settings" ? "Cleanup setting saved." : "") +
+          (syncFirst ? " Synced with GitHub." : "") +
+          (cleanedNote(r.removed, r.freed) || " No backups removed.") +
+          (r.failed.length ? ` ${r.failed.length} kept:\n${r.failed.join("\n")}` : ""),
+        r.failed.length ? "error" : "ok",
+      );
+    } catch (e) {
+      notify(String(e), "error");
+      if (cleanupAsk.kind === "settings") cleanupAsk.resolve(false);
+    } finally {
+      setCleanupBusy(null);
+      setCleanupAsk(null);
+      await reloadList();
+      refreshSync();
     }
   };
 
@@ -186,7 +272,9 @@ export default function App() {
       const summary =
         `Backed up ${r.backedUp} games` +
         (r.unchanged ? `, skipped ${r.unchanged} unchanged since their last backup` : "") +
-        ".";
+        "." +
+        cleanedNote(r.cleanedUp, r.freed);
+      if (r.cleanupWaiting.length) setCleanupAsk({ kind: "auto", items: r.cleanupWaiting });
       notify(
         r.failed.length
           ? `${summary} ${r.failed.length} failed:\n${r.failed.join("\n")}`
@@ -238,6 +326,8 @@ export default function App() {
                   : [
                       sync.pendingBackups > 0 &&
                         `${sync.pendingBackups} new ${sync.pendingBackups === 1 ? "backup" : "backups"}`,
+                      sync.pendingRemoved > 0 &&
+                        `${sync.pendingRemoved} removed ${sync.pendingRemoved === 1 ? "backup" : "backups"}`,
                       sync.pendingOther > 0 &&
                         `${sync.pendingOther} other ${sync.pendingOther === 1 ? "change" : "changes"}`,
                     ]
@@ -458,6 +548,10 @@ export default function App() {
                 )}
               </section>
 
+              {config && backups.length > 0 && (
+                <GameCleanupSection game={game.name} cleanup={config.cleanup} onSave={saveCleanup} />
+              )}
+
               {history.length > 0 && (
                 <section>
                   <h3>Restore history</h3>
@@ -505,6 +599,7 @@ export default function App() {
           sync={sync}
           appVersion={appVersion}
           onCheckUpdates={checkForUpdates}
+          onSaveCleanup={saveCleanup}
           onConnectGitHub={openConnect}
           onDisconnected={() => {
             notify("Disconnected from GitHub. Your repo and backups are unchanged.");
@@ -528,6 +623,19 @@ export default function App() {
           onClose={(restored) => {
             setRestoring(null);
             if (restored) scan();
+          }}
+        />
+      )}
+
+      {cleanupAsk && (
+        <CleanupConfirm
+          items={cleanupAsk.items}
+          auto={cleanupAsk.kind === "auto"}
+          busy={cleanupBusy}
+          onRemove={confirmCleanup}
+          onCancel={() => {
+            if (cleanupAsk.kind === "settings") cleanupAsk.resolve(false);
+            setCleanupAsk(null);
           }}
         />
       )}
