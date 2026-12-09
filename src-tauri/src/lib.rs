@@ -55,6 +55,16 @@ impl AppState {
         Ok((g.files.iter().cloned().collect(), g.save_paths.iter().cloned().collect()))
     }
 
+    /// Looks for save files again. Games create new save files (e.g. a new
+    /// save slot) while the app is open, so this runs before every backup.
+    fn rescan(&self) -> anyhow::Result<()> {
+        let manifest = self.manifest()?;
+        let config = self.config.lock().unwrap().clone();
+        let found = scan::scan(&manifest, &config);
+        *self.games.lock().unwrap() = found;
+        Ok(())
+    }
+
     fn save_roots(&self, name: &str) -> Vec<PathBuf> {
         self.game_files(name).map(|(_, roots)| roots).unwrap_or_default()
     }
@@ -161,10 +171,7 @@ impl AppState {
 
 #[tauri::command(async)]
 fn scan_games(state: State<AppState>) -> CmdResult<Vec<GameInfo>> {
-    let manifest = state.manifest().map_err(err)?;
-    let config = state.config.lock().unwrap().clone();
-    let found = scan::scan(&manifest, &config);
-    *state.games.lock().unwrap() = found;
+    state.rescan().map_err(err)?;
     Ok(game_list(&state))
 }
 
@@ -227,6 +234,7 @@ impl AppState {
 
 #[tauri::command(async)]
 fn backup_game(state: State<AppState>, name: String) -> CmdResult<BackupGameResult> {
+    state.rescan().map_err(err)?;
     let (files, roots) = state.game_files(&name).map_err(err)?;
     let meta = backup::create(&state.backup_root(), &name, &files, &roots, "manual").map_err(err)?;
     let c = state.auto_cleanup(&name);
@@ -255,6 +263,7 @@ struct BackupAllResult {
 
 #[tauri::command(async)]
 fn backup_all(state: State<AppState>) -> BackupAllResult {
+    let rescan_failed = state.rescan().err();
     let root = state.backup_root();
     let games: Vec<(String, Vec<PathBuf>, Vec<PathBuf>)> = state
         .games
@@ -270,6 +279,9 @@ fn backup_all(state: State<AppState>) -> BackupAllResult {
         })
         .collect();
     let mut result = BackupAllResult { backed_up: 0, unchanged: 0, failed: vec![], cleaned_up: 0, freed: 0, cleanup_waiting: vec![] };
+    if let Some(e) = rescan_failed {
+        result.failed.push(format!("Looking for new save files failed, so only files found earlier were backed up: {e:#}"));
+    }
     for (name, files, roots) in games {
         if backup::unchanged_since_latest(&root, &name, &files) {
             result.unchanged += 1;

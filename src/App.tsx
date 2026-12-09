@@ -138,6 +138,23 @@ export default function App() {
     scan();
   }, [scan]);
 
+  // Saves change while you play, so look again (quietly) whenever the user
+  // comes back to the app window.
+  useEffect(() => {
+    let last = Date.now();
+    const onFocus = () => {
+      if (busy || Date.now() - last < 5000) return;
+      last = Date.now();
+      api
+        .scanGames()
+        .then(setGames)
+        .catch(() => {});
+      refreshSync();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [busy, refreshSync]);
+
   useEffect(() => {
     if (selected) {
       api.listBackups(selected).then(setBackups);
