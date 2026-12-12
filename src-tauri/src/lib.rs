@@ -445,6 +445,24 @@ fn github_login_finish(state: State<AppState>, code: github::DeviceCode) -> CmdR
     Ok(acct)
 }
 
+/// State of the GitHub sign-in on this PC:
+/// "ok", "expired" (GitHub rejects it, or it went missing while a repo is
+/// linked), "none" (never connected), or "offline" (couldn't check).
+#[tauri::command(async)]
+fn github_check(state: State<AppState>) -> String {
+    let linked = state.config.lock().unwrap().github.is_some();
+    match github::saved_token() {
+        None if linked => "expired",
+        None => "none",
+        Some(t) => match github::token_works(&t) {
+            Ok(true) => "ok",
+            Ok(false) => "expired",
+            Err(_) => "offline",
+        },
+    }
+    .into()
+}
+
 #[tauri::command]
 fn github_login_cancel() {
     github::CANCEL_LOGIN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -562,6 +580,7 @@ pub fn run() {
             github_login_start,
             github_login_finish,
             github_login_cancel,
+            github_check,
             github_setup_repo,
             github_disconnect,
             github_prompt_dismiss,

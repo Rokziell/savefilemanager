@@ -51,7 +51,9 @@ export default function App() {
   const [toast, setToast] = useState<Toast>(null);
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [connect, setConnect] = useState<null | "full" | "repo">(null);
+  const [connect, setConnect] = useState<null | "full" | "repo" | "reconnect">(null);
+  /** The saved GitHub sign-in was rejected by GitHub (or went missing). */
+  const [signinExpired, setSigninExpired] = useState(false);
   const [appVersion, setAppVersion] = useState("");
   const [update, setUpdate] = useState<Update | null>(null);
   const [updateHidden, setUpdateHidden] = useState(false);
@@ -100,6 +102,13 @@ export default function App() {
 
   const openConnect = () => setConnect(sync?.connected && !sync.isRepo ? "repo" : "full");
 
+  /** Asks GitHub whether the saved sign-in still works (quiet when offline). */
+  const checkSignin = useCallback(async () => {
+    const s = await api.githubCheck().catch(() => "offline" as const);
+    if (s !== "offline") setSigninExpired(s === "expired");
+    return s;
+  }, []);
+
   const notify = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     setToast({ msg, kind });
     if (kind === "ok") setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), 5000);
@@ -137,6 +146,10 @@ export default function App() {
     api.getConfig().then(setConfig);
     scan();
   }, [scan]);
+
+  useEffect(() => {
+    checkSignin();
+  }, [checkSignin]);
 
   // Saves change while you play, so look again (quietly) whenever the user
   // comes back to the app window.
@@ -306,8 +319,15 @@ export default function App() {
   const restore = (b: BackupInfo) => setRestoring(b);
 
   const syncNow = async () => {
+    if (signinExpired) {
+      setConnect("reconnect");
+      return;
+    }
     const msg = await run("Syncing backups with GitHub…", api.syncNow);
     if (msg) notify(msg);
+    else if ((await checkSignin()) === "expired") {
+      notify("GitHub didn't accept the sign-in, so nothing was uploaded. Sign in again to sync.", "error");
+    }
     // A sync can download backups made on other PCs.
     await reloadList();
   };
@@ -390,6 +410,19 @@ export default function App() {
               </span>
             </>
           )}
+        </div>
+      )}
+
+      {signinExpired && sync?.isRepo && !connect && (
+        <div className="prompt-banner">
+          <span>
+            <strong>GitHub sign-in expired.</strong> Your backups are safe on this PC
+            {sync.pendingChanges > 0 ? " and waiting to upload" : ""}. Sign in again to keep
+            syncing.
+          </span>
+          <button className="primary small" onClick={() => setConnect("reconnect")} disabled={!!busy}>
+            Sign in again
+          </button>
         </div>
       )}
 
@@ -660,8 +693,16 @@ export default function App() {
       {connect && (
         <GitHubConnect
           repoOnly={connect === "repo"}
-          onClose={(changed) => {
+          reconnect={connect === "reconnect"}
+          onClose={async (changed) => {
+            const wasReconnect = connect === "reconnect";
             setConnect(null);
+            const s = await checkSignin();
+            if (wasReconnect && changed && s === "ok") {
+              // Upload what was made while signed out.
+              const msg = await run("Syncing backups with GitHub…", api.syncNow);
+              if (msg) notify(msg);
+            }
             if (changed) {
               api.getConfig().then(setConfig);
               reloadList();

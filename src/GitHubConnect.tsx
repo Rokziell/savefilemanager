@@ -7,15 +7,18 @@ type Step =
   | { kind: "code"; code: DeviceCode }
   | { kind: "repo"; login: string }
   | { kind: "done"; repo: RepoInfo; downloaded: number }
+  | { kind: "reconnected"; login: string; repo: string }
   | { kind: "error"; message: string };
 
 interface Props {
   /** Skip sign-in and only set up the repo (already signed in). */
   repoOnly?: boolean;
+  /** Sign in again after the sign-in expired; keeps the linked repo. */
+  reconnect?: boolean;
   onClose: (changed: boolean) => void;
 }
 
-export default function GitHubConnect({ repoOnly, onClose }: Props) {
+export default function GitHubConnect({ repoOnly, reconnect, onClose }: Props) {
   const [step, setStep] = useState<Step>({ kind: "starting" });
   const [copied, setCopied] = useState(false);
   const changed = useRef(false);
@@ -45,6 +48,14 @@ export default function GitHubConnect({ repoOnly, onClose }: Props) {
       const acct = await api.githubLoginFinish(code);
       changed.current = true;
       if (run.current !== id) return;
+      if (reconnect) {
+        // Same account: the repo link is kept, nothing else to set up.
+        const repo = (await api.getConfig()).github?.repo;
+        if (repo) {
+          setStep({ kind: "reconnected", login: acct.login, repo });
+          return;
+        }
+      }
       await setupRepo(acct.login, id);
     } catch (e) {
       if (run.current === id) setStep({ kind: "error", message: String(e) });
@@ -79,7 +90,7 @@ export default function GitHubConnect({ repoOnly, onClose }: Props) {
     <div className="modal-backdrop">
       <div className="modal connect" onClick={(e) => e.stopPropagation()}>
         <header className="modal-head">
-          <h2>Back up to GitHub</h2>
+          <h2>{reconnect ? "Sign in to GitHub again" : "Back up to GitHub"}</h2>
           <button className="ghost" onClick={close} aria-label="Close">
             ✕
           </button>
@@ -148,6 +159,13 @@ export default function GitHubConnect({ repoOnly, onClose }: Props) {
           </>
         )}
 
+        {step.kind === "reconnected" && (
+          <p className="connect-ok">
+            ✓ Signed in again as @{step.login}. Backups made in the meantime upload to{" "}
+            {step.repo} now.
+          </p>
+        )}
+
         {step.kind === "error" && (
           <>
             <p className="connect-error">{step.message}</p>
@@ -160,8 +178,11 @@ export default function GitHubConnect({ repoOnly, onClose }: Props) {
               Try again
             </button>
           )}
-          <button className={step.kind === "done" ? "primary" : "ghost"} onClick={close}>
-            {step.kind === "done" ? "Done" : "Cancel"}
+          <button
+            className={step.kind === "done" || step.kind === "reconnected" ? "primary" : "ghost"}
+            onClick={close}
+          >
+            {step.kind === "done" || step.kind === "reconnected" ? "Done" : "Cancel"}
           </button>
         </footer>
       </div>

@@ -192,6 +192,8 @@ export const api = {
   githubLoginFinish: (code: DeviceCode) =>
     invoke<{ login: string; id: number }>("github_login_finish", { code }),
   githubLoginCancel: () => invoke<void>("github_login_cancel"),
+  /** Whether the saved GitHub sign-in still works. */
+  githubCheck: () => invoke<"ok" | "expired" | "none" | "offline">("github_check"),
   githubSetupRepo: () =>
     invoke<{ repo: RepoInfo; downloadedBackups: number }>("github_setup_repo"),
   githubDisconnect: () => invoke<void>("github_disconnect"),

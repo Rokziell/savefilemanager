@@ -185,6 +185,20 @@ fn api_get(token: &str, path: &str) -> anyhow::Result<reqwest::blocking::Respons
         .send()?)
 }
 
+/// Ok(false) if GitHub rejects the token (expired or cancelled);
+/// Err if GitHub couldn't be reached (e.g. offline).
+pub fn token_works(token: &str) -> anyhow::Result<bool> {
+    let token = token.to_string();
+    on_thread(move || {
+        let res = api_get(&token, "/user")?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(false);
+        }
+        res.error_for_status()?;
+        Ok(true)
+    })
+}
+
 pub fn account(token: &str) -> anyhow::Result<Account> {
     let token = token.to_string();
     on_thread(move || {
@@ -257,4 +271,23 @@ pub fn find_or_create_repo(token: &str, login: &str) -> anyhow::Result<RepoInfo>
         repo.created = true;
         Ok(repo)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Checks the saved sign-in against GitHub (prints only the result, never the token):
+    /// cargo test check_saved_token -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn check_saved_token() {
+        let Some(t) = super::saved_token() else {
+            println!("RESULT: no token saved");
+            return;
+        };
+        println!("RESULT: token saved, {} chars, prefix {}", t.len(), &t[..4.min(t.len())]);
+        match super::token_works(&t) {
+            Ok(ok) => println!("RESULT: works: {ok}"),
+            Err(e) => println!("RESULT: rejected: {e:#}"),
+        }
+    }
 }
